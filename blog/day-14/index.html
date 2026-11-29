@@ -1,1 +1,51 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Day 14 — Asynchronous Apex</title><meta name="description" content="Asynchronous Apex | Salesforce Engineering Journey"><link rel="canonical" href="https://debarshi-ghosh.github.io/debarshi-salesforce-portfolio/blog/day-14/"><link rel="stylesheet" href="../../assets/site.css"></head><body><div id="shared-header"></div><main><section><div class="wrap"><div class="eyebrow">SALESFORCE ENGINEERING JOURNEY · DAY 14</div><h1>Asynchronous Apex</h1><h2>Choosing an asynchronous mechanism</h2><p>Future methods accept primitive parameters and run asynchronously. Queueable Apex supports job monitoring, complex state and chaining. Batch Apex processes large datasets in separate transactions. Scheduled Apex runs at a specified time using a CRON expression.</p><h2>Production considerations</h2><p>Choose Queueable for most background processing, Batch for large datasets and Scheduled Apex for time-based execution. Design for retries, governor limits and idempotency. Asynchronous execution is not a guarantee of immediate processing.</p><nav><a href="../day-13/">Previous day</a> · <a href="../day-15/">Next day</a> · <a href="../roadmap/">30-Day Roadmap</a></nav></div></section></main><div id="shared-footer"></div><script src="../../assets/js/layout.js"></script></body></html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Day 14 — Asynchronous Apex</title><meta name="description" content="Asynchronous Apex | Salesforce Engineering Journey"><link rel="canonical" href="https://debarshi-ghosh.github.io/debarshi-salesforce-portfolio/blog/day-14/"><link rel="stylesheet" href="../../assets/site.css"></head><body><div id="shared-header"></div><main><section><div class="wrap"><div class="eyebrow">SALESFORCE ENGINEERING JOURNEY · DAY 14</div><h1>Asynchronous Apex</h1><h2>1. Why asynchronous Apex matters</h2><p>Synchronous Apex shares transaction limits with triggers, flows and other automation. Background processing separates work into another transaction with its own limits. It does not remove limits, guarantee immediate execution or make an integration automatically reliable. Choose the mechanism according to volume, timing, observability and failure handling.</p>
+<h2>2. Future methods</h2><p>A future method is static, returns void and uses @future. Parameters must be primitives or collections of primitives. Pass record IDs rather than serialized records, then query the latest state in the asynchronous transaction.</p><pre><code>@future(callout=true)
+public static void notifyAccounts(Set&lt;Id&gt; ids) {
+    List&lt;Account&gt; accounts = [
+        SELECT Id, Name FROM Account WHERE Id IN :ids
+    ];
+    // Perform a callout using a Named Credential.
+}</code></pre><p>Future execution order is not guaranteed. Future methods cannot be chained from another future method, and batch or scheduled contexts impose additional restrictions. Prefer Queueable when you need a job ID, richer state or controlled chaining.</p>
+<h2>3. Queueable Apex</h2><p>Implement Queueable and execute with System.enqueueJob. The returned job ID can be monitored through AsyncApexJob. A queueable can carry serializable member state and enqueue one successor from its execute method. Keep payloads small and query current records when freshness matters.</p><pre><code>public class AccountJob implements Queueable {
+    private Set&lt;Id&gt; ids;
+    public AccountJob(Set&lt;Id&gt; ids) {
+        this.ids = ids;
+    }
+    public void execute(QueueableContext context) {
+        List&lt;Account&gt; rows = [
+            SELECT Id, Description FROM Account WHERE Id IN :ids
+        ];
+        for (Account a : rows) {
+            a.Description = 'Processed';
+        }
+        update rows;
+    }
+}</code></pre><p>Enqueue after collecting IDs outside loops. A synchronous transaction can enqueue up to 50 queueable jobs; an asynchronous transaction can enqueue only one. Avoid unbounded chains and make repeated execution safe.</p>
+<h2>4. Batch Apex</h2><p>Database.Batchable&lt;SObject&gt; divides a large dataset into scopes. start supplies a QueryLocator or Iterable, execute processes each scope in a separate transaction, and finish performs completion work. A QueryLocator can address up to 50 million records. Each scope has independent governor limits and failures do not roll back successful scopes.</p><pre><code>public class AccountBatch
+    implements Database.Batchable&lt;SObject&gt; {
+    public Database.QueryLocator start(Database.BatchableContext c) {
+        return Database.getQueryLocator(
+            'SELECT Id, Description FROM Account'
+        );
+    }
+    public void execute(Database.BatchableContext c,
+                        List&lt;SObject&gt; scope) {
+        List&lt;Account&gt; rows = (List&lt;Account&gt;)scope;
+        for (Account a : rows) a.Description = 'Reviewed';
+        update rows;
+    }
+    public void finish(Database.BatchableContext c) {
+        // Record completion or enqueue follow-up work.
+    }
+}</code></pre><p>Invoke Database.executeBatch(new AccountBatch(), 200). Use selective queries and tune scope size for CPU, heap, DML and callout limits. Database.Stateful preserves instance members between scopes but increases serialization overhead; use it only when cross-scope state is necessary.</p>
+<h2>5. Scheduled Apex</h2><p>Implement Schedulable and use System.schedule with a Salesforce CRON expression. Scheduling uses the scheduling user's time zone. The requested time is not an execution SLA. Scheduled Apex uses synchronous governor limits for its execution and can launch a batch or queueable for heavier work.</p><pre><code>public class NightlyAccounts implements Schedulable {
+    public void execute(SchedulableContext context) {
+        Database.executeBatch(new AccountBatch(), 200);
+    }
+}
+// Schedule daily at 02:00 in the scheduling user's time zone.
+System.schedule('Nightly Accounts', '0 0 2 * * ?', new NightlyAccounts());</code></pre>
+<h2>6. Limits and mechanism selection</h2><p>Asynchronous transactions generally have 200 SOQL queries, 60 seconds of CPU time and 12 MB heap, subject to context-specific exceptions. The shared daily asynchronous Apex allocation is generally 250,000 executions or 200 times the qualifying user-license count, whichever is greater. Check the current limits reference for edition and feature exceptions.</p><p>Use Future for simple legacy fire-and-forget work; Queueable for monitored background jobs and controlled chaining; Batch for large data volumes; Scheduled Apex for time-driven orchestration. Never enqueue one job per record.</p>
+<h2>7. Reliability and transaction boundaries</h2><p>Jobs run after the originating transaction commits. Design for delayed execution, duplicate requests and stale data. Use an idempotency key or processing-status record, bounded retries with backoff, and a durable error log. Monitor AsyncApexJob and CronTrigger; distinguish a failed job from a successful job containing record-level partial failures. Use Database.update(records, false) and inspect SaveResult when partial success is required.</p>
+<h2>8. Testing asynchronous Apex</h2><p>Place the enqueue, batch execution or schedule between Test.startTest() and Test.stopTest(). Assert persisted outcomes after stopTest rather than merely checking that a job was submitted. Test a single batch scope per test, mock callouts with HttpCalloutMock, and test chained jobs independently because nested asynchronous work is not guaranteed to run in the same test.</p>
+<h2>Official Salesforce references</h2><ul><li><a href="https://developer.salesforce.com/docs/atlas.en-us.apexcode.meta/apexcode/apex_asynch_overview.htm">Asynchronous Apex overview</a></li><li><a href="https://developer.salesforce.com/docs/atlas.en-us.apexcode.meta/apexcode/apex_batch_interface.htm">Batch Apex</a></li><li><a href="https://developer.salesforce.com/docs/atlas.en-us.apexcode.meta/apexcode/apex_scheduler.htm">Scheduled Apex</a></li><li><a href="../governor-limits/">Governor Limits reference</a></li></ul><nav><a href="../day-13/">Previous day</a> · <a href="../day-15/">Next day</a> · <a href="../roadmap/">30-Day Roadmap</a></nav></div></section></main><div id="shared-footer"></div><script src="../../assets/js/layout.js"></script></body></html>
